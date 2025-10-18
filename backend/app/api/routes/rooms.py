@@ -9,6 +9,7 @@ import logging
 from app.models.schemas import RoomResponse, RoomTypeResponse, ResponseModel
 from app.database.connection import DatabaseOperations
 from app.database.queries import RoomQueries, RoomTypeQueries
+from app.services.booking_service import BookingService
 from app.api.dependencies import get_current_user, require_role
 
 logger = logging.getLogger(__name__)
@@ -127,11 +128,8 @@ async def check_room_availability(
 
         logger.info(f"Checking availability: branch={branchID}, type={typeID}, dates={checkInDate} to {checkOutDate}")
 
-        available_rooms = DatabaseOperations.execute_query(
-            RoomQueries.CHECK_ROOM_AVAILABILITY,
-            (branchID, typeID, branchID, checkOutDate, checkInDate,
-             checkOutDate, checkInDate, checkInDate, checkOutDate),
-            fetch_all=True
+        available_rooms = BookingService.check_room_availability(
+            branchID, typeID, checkInDate, checkOutDate
         )
 
         logger.info(f"Found {len(available_rooms) if available_rooms else 0} available rooms")

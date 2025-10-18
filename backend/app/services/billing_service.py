@@ -14,6 +14,7 @@ from app.database.queries import (
 )
 from app.utils.helpers import DateTimeHelper, MoneyHelper
 from app.utils.validators import Validators
+import pymysql
 
 logger = logging.getLogger(__name__)
 
@@ -241,72 +242,24 @@ class BillingService:
             Transaction ID or None
         """
         try:
-            # Validate amount
-            is_valid, error_msg = Validators.validate_amount(float(amount))
-            if not is_valid:
-                raise ValueError(error_msg)
-            
-            # Get invoice
-            invoice = BillingService.get_invoice_by_id(invoice_id)
-            if not invoice:
-                raise ValueError("Invoice not found")
-            
-            if invoice['invoiceStatus'] == 'Paid':
-                raise ValueError("Invoice is already fully paid")
-            
-            if invoice['invoiceStatus'] == 'Cancelled':
-                raise ValueError("Cannot process payment for cancelled invoice")
-            
-            # Calculate balance due
-            balance_due = invoice['totalAmount'] - invoice['settledAmount']
-            
-            if amount > balance_due:
-                raise ValueError(f"Payment amount exceeds balance due ({balance_due})")
-            
+            # Delegate validation and updates to stored procedure
             with Database.get_db_connection() as conn:
                 cursor = conn.cursor()
-                
-                # Create payment record
                 cursor.execute(
-                    PaymentQueries.CREATE_PAYMENT,
-                    (invoice_id, date.today(), payment_method, amount)
+                    "CALL sp_AddPayment(%s,%s,%s)",
+                    (invoice_id, payment_method, float(amount))
                 )
-                transaction_id = cursor.lastrowid
-                
-                # Update invoice settled amount
-                new_settled = invoice['settledAmount'] + amount
-                
-                # Determine new status
-                if new_settled >= invoice['totalAmount']:
-                    new_status = 'Paid'
-                elif new_settled > 0:
-                    new_status = 'Partially Paid'
-                else:
-                    new_status = 'Pending'
-                
-                cursor.execute(
-                    InvoiceQueries.UPDATE_INVOICE_SETTLED_AMOUNT,
-                    (new_settled, new_status, invoice_id)
-                )
-                
-                # Log the payment
-                cursor.execute(
-                    LogQueries.CREATE_LOG,
-                    (
-                        None,  # branchID - get from booking if needed
-                        user_id,
-                        invoice['bookingID'],
-                        'Payment',
-                        f"Payment of {amount} via {payment_method}"
-                    )
-                )
-                
+                result = cursor.fetchone()
                 conn.commit()
                 cursor.close()
+
+            transaction_id = result.get('transactionID') if result else None
+            logger.info(f"Payment processed via SP: {amount} for invoice {invoice_id} (tx {transaction_id})")
+            return transaction_id
                 
-                logger.info(f"Payment processed: {amount} for invoice {invoice_id}")
-                return transaction_id
-                
+        except pymysql.err.InternalError as e:
+            logger.error(f"DB error during process_payment: {e}")
+            raise ValueError(str(e))
         except Exception as e:
             logger.error(f"Failed to process payment: {e}")
             raise

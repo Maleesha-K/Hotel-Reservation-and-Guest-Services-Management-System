@@ -6,6 +6,7 @@ from typing import Optional, Dict, Any, List
 from datetime import datetime
 from decimal import Decimal
 import logging
+import pymysql
 
 from app.database.connection import DatabaseOperations, Database
 from app.database.queries import (
@@ -34,39 +35,16 @@ class BookingService:
             if not is_valid:
                 raise ValueError(error_msg)
             
-            # Direct SQL query with all required fields
-            query = """
-                SELECT r.roomID, r.branchID, r.typeID, r.roomNo, r.roomStatus,
-                       rt.typeName, rt.capacity, rt.currRate,
-                       br.branchLocation
-                FROM Room r
-                JOIN Room_Type rt ON r.typeID = rt.typeID
-                JOIN Branch br ON r.branchID = br.branchID
-                WHERE r.branchID = %s 
-                AND r.typeID = %s 
-                AND r.roomStatus = 'Available'
-                AND r.roomID NOT IN (
-                    SELECT roomID 
-                    FROM Booking 
-                    WHERE branchID = %s
-                    AND bookingStatus IN ('Booked', 'CheckedIn')
-                    AND (
-                        (checkInDate <= %s AND checkOutDate > %s)
-                        OR (checkInDate < %s AND checkOutDate >= %s)
-                        OR (checkInDate >= %s AND checkOutDate <= %s)
-                    )
+            # Use stored procedure to compute availability
+            with Database.get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "CALL sp_GetAvailableRooms(%s,%s,%s,%s)",
+                    (branch_id, type_id, check_in, check_out)
                 )
-                ORDER BY r.roomNo
-            """
-            
-            available_rooms = DatabaseOperations.execute_query(
-                query,
-                (branch_id, type_id, branch_id, 
-                 check_out, check_in,
-                 check_out, check_in,
-                 check_in, check_out),
-                fetch_all=True
-            )
+                available_rooms = cursor.fetchall()
+                conn.commit()
+                cursor.close()
             
             logger.info(f"Found {len(available_rooms)} available rooms")
             return available_rooms
@@ -79,75 +57,43 @@ class BookingService:
     def create_booking(booking_data: Dict[str, Any], user_id: int) -> Optional[int]:
         """Create a new booking"""
         try:
-            is_valid, error_msg = Validators.validate_date_range(
-                booking_data['checkInDate'],
-                booking_data['checkOutDate']
-            )
-            if not is_valid:
-                raise ValueError(error_msg)
-            
-            room = DatabaseOperations.execute_query(
-                RoomQueries.GET_ROOM_BY_ID,
-                (booking_data['roomID'],),
-                fetch_one=True
-            )
-            
-            if not room:
-                raise ValueError("Room not found")
-            
-            if room['roomStatus'] != 'Available':
-                raise ValueError(f"Room is not available")
-            
-            is_valid, error_msg = Validators.validate_guest_count(
-                booking_data['numGuests'],
-                room['capacity']
-            )
-            if not is_valid:
-                raise ValueError(error_msg)
-            
-            available_rooms = BookingService.check_room_availability(
-                booking_data['branchID'],
-                room['typeID'],
-                booking_data['checkInDate'],
-                booking_data['checkOutDate']
-            )
-            
-            if not any(r['roomID'] == booking_data['roomID'] for r in available_rooms):
-                raise ValueError("Room is not available for selected dates")
-            
-            create_query = """
-                INSERT INTO Booking (guestID, branchID, roomID, rate, checkInDate, checkOutDate, numGuests, bookingStatus)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            """
-            
-            booking_id = DatabaseOperations.execute_insert(
-                create_query,
-                (
-                    booking_data['guestID'],
-                    booking_data['branchID'],
-                    booking_data['roomID'],
-                    room['currRate'],
-                    booking_data['checkInDate'],
-                    booking_data['checkOutDate'],
-                    booking_data['numGuests'],
-                    'Booked'
+            # Let database enforce all constraints via stored procedure
+            from app.database.connection import Database
+            with Database.get_db_connection() as conn:
+                cursor = conn.cursor()
+                # CALL sp_CreateBooking with OUT param as user var and fetch result
+                cursor.execute(
+                    "CALL sp_CreateBooking(%s,%s,%s,%s,%s,%s,@out_bookingID)",
+                    (
+                        booking_data['guestID'],
+                        booking_data['branchID'],
+                        booking_data['roomID'],
+                        booking_data['checkInDate'],
+                        booking_data['checkOutDate'],
+                        booking_data['numGuests']
+                    )
                 )
-            )
-            
-            DatabaseOperations.execute_insert(
-                LogQueries.CREATE_LOG,
-                (
-                    booking_data['branchID'],
-                    user_id,
-                    booking_id,
-                    'Create',
-                    f"Booking created for room {room['roomNo']}"
-                )
-            )
-            
-            logger.info(f"Booking created: ID {booking_id}")
+                # First result set returns Message and bookingID
+                result = cursor.fetchone()
+                booking_id = None
+                if result and 'bookingID' in result:
+                    booking_id = result['bookingID']
+                else:
+                    # Fallback: read @out_bookingID
+                    cursor.nextset()
+                    cursor.execute("SELECT @out_bookingID AS bookingID")
+                    out_row = cursor.fetchone()
+                    booking_id = out_row['bookingID'] if out_row else None
+                conn.commit()
+                cursor.close()
+
+            logger.info(f"Booking created via SP: ID {booking_id}")
             return booking_id
             
+        except pymysql.err.InternalError as e:
+            # Convert SQLSTATE '45000' to validation error
+            logger.error(f"DB error during create_booking: {e}")
+            raise ValueError(str(e))
         except Exception as e:
             logger.error(f"Failed to create booking: {e}")
             raise
@@ -279,44 +225,18 @@ class BookingService:
     def check_in(booking_id: int, user_id: int) -> bool:
         """Check in a guest"""
         try:
+            from app.database.connection import Database
             with Database.get_db_connection() as conn:
                 cursor = conn.cursor()
-                
-                booking = BookingService.get_booking_by_id(booking_id)
-                
-                if not booking:
-                    raise ValueError("Booking not found")
-                
-                if booking['bookingStatus'] != 'Booked':
-                    raise ValueError(f"Cannot check in: status is {booking['bookingStatus']}")
-                
-                cursor.execute(
-                    "UPDATE Booking SET bookingStatus = %s WHERE bookingID = %s",
-                    ('CheckedIn', booking_id)
-                )
-                
-                cursor.execute(
-                    "UPDATE Room SET roomStatus = %s WHERE roomID = %s",
-                    ('Occupied', booking['roomID'])
-                )
-                
-                cursor.execute(
-                    LogQueries.CREATE_LOG,
-                    (
-                        booking['branchID'],
-                        user_id,
-                        booking_id,
-                        'CheckIn',
-                        f"Guest checked in to room {booking['roomNo']}"
-                    )
-                )
-                
+                cursor.execute("CALL sp_CheckInGuest(%s)", (booking_id,))
                 conn.commit()
                 cursor.close()
+            logger.info(f"Check-in successful (SP) for booking {booking_id}")
+            return True
                 
-                logger.info(f"Check-in successful for booking {booking_id}")
-                return True
-                
+        except pymysql.err.InternalError as e:
+            logger.error(f"DB error during check_in: {e}")
+            raise ValueError(str(e))
         except Exception as e:
             logger.error(f"Check-in failed: {e}")
             raise
@@ -325,44 +245,23 @@ class BookingService:
     def check_out(booking_id: int, user_id: int) -> bool:
         """Check out a guest"""
         try:
+            from app.database.connection import Database
             with Database.get_db_connection() as conn:
                 cursor = conn.cursor()
-                
-                booking = BookingService.get_booking_by_id(booking_id)
-                
-                if not booking:
-                    raise ValueError("Booking not found")
-                
-                if booking['bookingStatus'] != 'CheckedIn':
-                    raise ValueError(f"Cannot check out: status is {booking['bookingStatus']}")
-                
-                cursor.execute(
-                    "UPDATE Booking SET bookingStatus = %s WHERE bookingID = %s",
-                    ('CheckedOut', booking_id)
-                )
-                
-                cursor.execute(
-                    "UPDATE Room SET roomStatus = %s WHERE roomID = %s",
-                    ('Available', booking['roomID'])
-                )
-                
-                cursor.execute(
-                    LogQueries.CREATE_LOG,
-                    (
-                        booking['branchID'],
-                        user_id,
-                        booking_id,
-                        'CheckOut',
-                        f"Guest checked out from room {booking['roomNo']}"
-                    )
-                )
-                
+                # Use user variables for OUT params
+                cursor.execute("CALL sp_CheckOutGuest(%s, @out_invoiceID, @out_total)", (booking_id,))
+                # Optionally read results
+                cursor.nextset()
+                cursor.execute("SELECT @out_invoiceID AS invoiceID, @out_total AS totalAmount")
+                _ = cursor.fetchone()
                 conn.commit()
                 cursor.close()
+            logger.info(f"Check-out successful (SP) for booking {booking_id}")
+            return True
                 
-                logger.info(f"Check-out successful for booking {booking_id}")
-                return True
-                
+        except pymysql.err.InternalError as e:
+            logger.error(f"DB error during check_out: {e}")
+            raise ValueError(str(e))
         except Exception as e:
             logger.error(f"Check-out failed: {e}")
             raise
@@ -389,21 +288,22 @@ class BookingService:
             if not is_valid:
                 raise ValueError(error_msg)
             
-            update_query = """
-                UPDATE Booking 
-                SET checkInDate = %s, checkOutDate = %s, numGuests = %s
-                WHERE bookingID = %s
-            """
-            
-            affected_rows = DatabaseOperations.execute_update(
-                update_query,
-                (
-                    check_in,
-                    check_out,
-                    update_data.get('numGuests', booking['numGuests']),
-                    booking_id
+            # Delegate to stored procedure to apply checks
+            from app.database.connection import Database
+            with Database.get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "CALL sp_UpdateBooking(%s,%s,%s,%s)",
+                    (
+                        booking_id,
+                        check_in,
+                        check_out,
+                        update_data.get('numGuests', booking['numGuests'])
+                    )
                 )
-            )
+                affected_rows = 1
+                conn.commit()
+                cursor.close()
             
             DatabaseOperations.execute_insert(
                 LogQueries.CREATE_LOG,
@@ -419,6 +319,9 @@ class BookingService:
             logger.info(f"Booking {booking_id} updated")
             return affected_rows > 0
             
+        except pymysql.err.InternalError as e:
+            logger.error(f"DB error during update_booking: {e}")
+            raise ValueError(str(e))
         except Exception as e:
             logger.error(f"Failed to update booking: {e}")
             raise
@@ -427,41 +330,18 @@ class BookingService:
     def cancel_booking(booking_id: int, user_id: int) -> bool:
         """Cancel a booking"""
         try:
-            booking = BookingService.get_booking_by_id(booking_id)
-            if not booking:
-                raise ValueError("Booking not found")
+            from app.database.connection import Database
+            with Database.get_db_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("CALL sp_CancelBooking(%s)", (booking_id,))
+                conn.commit()
+                cursor.close()
+            logger.info(f"Booking {booking_id} cancelled via SP")
+            return True
             
-            if booking['bookingStatus'] == 'Cancelled':
-                raise ValueError("Booking is already cancelled")
-            
-            if booking['bookingStatus'] == 'CheckedOut':
-                raise ValueError("Cannot cancel a checked-out booking")
-            
-            affected_rows = DatabaseOperations.execute_update(
-                "UPDATE Booking SET bookingStatus = %s WHERE bookingID = %s",
-                ('Cancelled', booking_id)
-            )
-            
-            if booking['bookingStatus'] == 'CheckedIn':
-                DatabaseOperations.execute_update(
-                    "UPDATE Room SET roomStatus = %s WHERE roomID = %s",
-                    ('Available', booking['roomID'])
-                )
-            
-            DatabaseOperations.execute_insert(
-                LogQueries.CREATE_LOG,
-                (
-                    booking['branchID'],
-                    user_id,
-                    booking_id,
-                    'Update',
-                    "Booking cancelled"
-                )
-            )
-            
-            logger.info(f"Booking {booking_id} cancelled")
-            return affected_rows > 0
-            
+        except pymysql.err.InternalError as e:
+            logger.error(f"DB error during cancel_booking: {e}")
+            raise ValueError(str(e))
         except Exception as e:
             logger.error(f"Failed to cancel booking: {e}")
             raise

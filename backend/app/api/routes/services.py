@@ -5,12 +5,13 @@ Handles service requests and usage tracking
 from fastapi import APIRouter, HTTPException, status, Depends
 from typing import Dict, Any, List
 from datetime import datetime
+import pymysql
 import logging
 
 from app.models.schemas import (
     ServiceResponse, ServiceUsageCreate, ServiceUsageResponse, ResponseModel
 )
-from app.database.connection import DatabaseOperations
+from app.database.connection import DatabaseOperations, Database
 from app.database.queries import ServiceQueries, ServiceUsageQueries, BookingQueries, LogQueries
 from app.api.dependencies import get_current_user, require_role
 
@@ -67,6 +68,12 @@ async def get_service(
         
         return service
         
+    except pymysql.err.InternalError as e:
+        # Map DB validation errors to 400
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e)
+        )
     except HTTPException:
         raise
     except Exception as e:
@@ -88,72 +95,24 @@ async def create_service_usage(
     Available to: Admin, Manager, Reception, Staff
     """
     try:
-        # Verify booking exists
-        booking = DatabaseOperations.execute_query(
-            BookingQueries.GET_BOOKING_BY_ID,
-            (usage_data.bookingID,),
-            fetch_one=True
-        )
-        
-        if not booking:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Booking not found"
+        # Delegate validations and creation to stored procedure
+        with Database.get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "CALL sp_AddServiceToBooking(%s,%s,%s)",
+                (usage_data.bookingID, usage_data.serviceID, usage_data.quantity)
             )
-        
-        if booking['bookingStatus'] not in ['CheckedIn', 'Booked']:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Can only add services to active bookings"
-            )
-        
-        # Get service details
-        service = DatabaseOperations.execute_query(
-            ServiceQueries.GET_SERVICE_BY_ID,
-            (usage_data.serviceID,),
-            fetch_one=True
-        )
-        
-        if not service:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Service not found"
-            )
-        
-        # Generate unique usage ID (using timestamp + booking ID)
-        usage_id = int(datetime.now().timestamp() * 1000)
-        
-        # Create service usage record
-        DatabaseOperations.execute_insert(
-            ServiceUsageQueries.CREATE_SERVICE_USAGE,
-            (
-                usage_id,
-                usage_data.bookingID,
-                usage_data.serviceID,
-                service['ratePerUnit'],
-                usage_data.quantity,
-                datetime.now()
-            )
-        )
-        
-        # Log the action
-        DatabaseOperations.execute_insert(
-            LogQueries.CREATE_LOG,
-            (
-                booking['branchID'],
-                current_user['userID'],
-                usage_data.bookingID,
-                'Other',
-                f"Service '{service['serviceType']}' added to booking"
-            )
-        )
-        
-        logger.info(f"Service usage recorded: {usage_id}")
-        
+            result = cursor.fetchone()
+            conn.commit()
+            cursor.close()
+
+        usage_id = result.get('UsageID') if result else None
+        logger.info(f"Service usage recorded via SP: {usage_id}")
+
         return {
             "success": True,
-            "message": "Service usage recorded successfully",
-            "data": {"usageID": usage_id}
+            "message": result.get('Message') if result else "Service usage recorded successfully",
+            "data": {"usageID": usage_id, "totalCharge": result.get('TotalCharge') if result else None}
         }
         
     except HTTPException:
