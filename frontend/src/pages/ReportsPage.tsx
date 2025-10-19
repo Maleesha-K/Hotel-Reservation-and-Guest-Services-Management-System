@@ -20,6 +20,14 @@ interface ReportData {
   unpaidBalances?: any[];
 }
 
+// Map UI ids to ReportData keys
+const reportKeyMap: Record<string, keyof ReportData> = {
+  occupancy: "occupancy",
+  revenue: "revenue",
+  "service-usage": "serviceUsage",
+  "unpaid-balances": "unpaidBalances",
+};
+
 const ReportsPage = () => {
   const { user } = useAuth();
   const [loading, setLoading] = useState(false);
@@ -84,13 +92,13 @@ const ReportsPage = () => {
       console.log("Generating service usage report with params:", {
         startDate: dateRange.startDate,
         endDate: dateRange.endDate,
-        branchID: user?.branchID || 1,
+        branchID: user?.branchID ?? 0,
       });
 
       const response = (await api.post("/reports/service-usage", {
         startDate: dateRange.startDate,
         endDate: dateRange.endDate,
-        branchID: user?.branchID || 1,
+        branchID: user?.branchID ?? 0,
       })) as any;
 
       console.log("Service usage response:", response);
@@ -101,7 +109,11 @@ const ReportsPage = () => {
       toast.success("Service usage report generated successfully");
     } catch (error: any) {
       console.error("Error generating service usage report:", error);
-      toast.error("Failed to generate service usage report");
+      const msg =
+        error?.response?.data?.detail ||
+        error?.message ||
+        "Failed to generate service usage report";
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -110,7 +122,7 @@ const ReportsPage = () => {
   const getUnpaidBalances = async () => {
     try {
       setLoading(true);
-      const branchId = user?.branchID || 1;
+      const branchId = user?.branchID ?? 0;
       console.log("Getting unpaid balances for branch:", branchId);
 
       const response = (await api.get(
@@ -125,14 +137,19 @@ const ReportsPage = () => {
       toast.success("Unpaid balances report generated successfully");
     } catch (error: any) {
       console.error("Error getting unpaid balances:", error);
-      toast.error("Failed to load unpaid balances");
+      const msg =
+        error?.response?.data?.detail ||
+        error?.message ||
+        "Failed to load unpaid balances";
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
   };
 
   const exportReport = () => {
-    const currentReportData = reportData[selectedReport as keyof ReportData];
+    const currentKey = reportKeyMap[selectedReport];
+    const currentReportData = reportData[currentKey];
     console.log("Export report - Current data:", currentReportData);
     console.log("Export report - Selected report:", selectedReport);
     console.log("Export report - All report data:", reportData);
@@ -171,7 +188,8 @@ const ReportsPage = () => {
   };
 
   const exportReportAsCSV = () => {
-    const currentReportData = reportData[selectedReport as keyof ReportData];
+    const currentKey = reportKeyMap[selectedReport];
+    const currentReportData = reportData[currentKey];
     console.log("Export CSV - Current data:", currentReportData);
     console.log("Export CSV - Is array:", Array.isArray(currentReportData));
     console.log("Export CSV - Length:", currentReportData?.length);
@@ -455,10 +473,10 @@ const ReportsPage = () => {
               </button>
 
               {/* Show export buttons when report data exists */}
-              {reportData[selectedReport as keyof ReportData] &&
-                (Array.isArray(reportData[selectedReport as keyof ReportData])
-                  ? reportData[selectedReport as keyof ReportData]!.length > 0
-                  : reportData[selectedReport as keyof ReportData]) && (
+              {reportData[reportKeyMap[selectedReport]] &&
+                (Array.isArray(reportData[reportKeyMap[selectedReport]])
+                  ? reportData[reportKeyMap[selectedReport]]!.length > 0
+                  : reportData[reportKeyMap[selectedReport]]) && (
                   <div className="flex gap-2">
                     <button
                       onClick={exportReport}
@@ -481,18 +499,18 @@ const ReportsPage = () => {
         </Card>
 
         {/* Report Results */}
-        {reportData[selectedReport as keyof ReportData] && (
+        {reportData[reportKeyMap[selectedReport]] && (
           <Card title="Report Results">
             <div className="space-y-4">
               {/* Table view for better readability */}
-              {Array.isArray(reportData[selectedReport as keyof ReportData]) &&
-              reportData[selectedReport as keyof ReportData]!.length > 0 ? (
+              {Array.isArray(reportData[reportKeyMap[selectedReport]]) &&
+              reportData[reportKeyMap[selectedReport]]!.length > 0 ? (
                 <div className="overflow-x-auto">
                   <table className="min-w-full bg-white border border-gray-200 rounded-lg">
                     <thead className="bg-gray-50">
                       <tr>
                         {Object.keys(
-                          reportData[selectedReport as keyof ReportData]![0]
+                          reportData[reportKeyMap[selectedReport]]![0]
                         ).map((header) => (
                           <th
                             key={header}
@@ -506,7 +524,7 @@ const ReportsPage = () => {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-200">
-                      {reportData[selectedReport as keyof ReportData]!.map(
+                      {reportData[reportKeyMap[selectedReport]]!.map(
                         (row: any, index: number) => (
                           <tr key={index} className="hover:bg-gray-50">
                             {Object.entries(row).map(([key, value]) => (
@@ -533,7 +551,7 @@ const ReportsPage = () => {
                 <div className="bg-gray-50 p-4 rounded-lg">
                   <pre className="text-sm text-gray-700 whitespace-pre-wrap">
                     {JSON.stringify(
-                      reportData[selectedReport as keyof ReportData],
+                      reportData[reportKeyMap[selectedReport]],
                       null,
                       2
                     )}
