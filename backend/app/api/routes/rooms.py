@@ -5,6 +5,7 @@ Handles room and room type management
 from fastapi import APIRouter, HTTPException, status, Depends, Query
 from typing import Dict, Any, List
 import logging
+from datetime import datetime
 
 from app.models.schemas import RoomResponse, RoomTypeResponse, ResponseModel
 from app.database.connection import DatabaseOperations
@@ -126,10 +127,43 @@ async def check_room_availability(
                 detail="Missing required fields: branchID, typeID, checkInDate, checkOutDate"
             )
 
-        logger.info(f"Checking availability: branch={branchID}, type={typeID}, dates={checkInDate} to {checkOutDate}")
+        # Coerce IDs to int
+        try:
+            branch_id_int = int(branchID)
+            type_id_int = int(typeID)
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="branchID and typeID must be integers"
+            )
+
+        # Parse dates from ISO strings produced by <input type='datetime-local'> (e.g., 2025-10-19T13:34)
+        try:
+            ci = datetime.fromisoformat(checkInDate)
+            co = datetime.fromisoformat(checkOutDate)
+        except Exception:
+            # Fallback: replace 'T' with space and add seconds if missing
+            try:
+                checkIn_fixed = checkInDate.replace('T', ' ')
+                checkOut_fixed = checkOutDate.replace('T', ' ')
+                if len(checkIn_fixed) == 16:
+                    checkIn_fixed += ":00"
+                if len(checkOut_fixed) == 16:
+                    checkOut_fixed += ":00"
+                ci = datetime.strptime(checkIn_fixed, "%Y-%m-%d %H:%M:%S")
+                co = datetime.strptime(checkOut_fixed, "%Y-%m-%d %H:%M:%S")
+            except Exception:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid date format. Use ISO 8601 (e.g., 2025-10-19T13:34)."
+                )
+
+        logger.info(
+            f"Checking availability: branch={branch_id_int}, type={type_id_int}, dates={ci} to {co}"
+        )
 
         available_rooms = BookingService.check_room_availability(
-            branchID, typeID, checkInDate, checkOutDate
+            branch_id_int, type_id_int, ci, co
         )
 
         logger.info(f"Found {len(available_rooms) if available_rooms else 0} available rooms")
@@ -138,6 +172,13 @@ async def check_room_availability(
 
     except HTTPException:
         raise
+    except ValueError as e:
+        # Validation errors from service (e.g., past dates)
+        logger.warning(f"Availability validation error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e)
+        )
     except Exception as e:
         logger.error(f"Failed to check availability: {e}")
         raise HTTPException(
